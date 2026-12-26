@@ -77,10 +77,19 @@ jobs:
         run: cmake -S runtime -B build/runtime-macos -G Ninja && ninja -C build/runtime-macos
       - name: Java parts
         run: scripts/build-java.sh
+      - name: Android files and boot image
+        run: |
+          # run-dalvikvm-mac.sh lays out build/android-root only when that folder does not exist yet,
+          # so it has to be the first script that touches it.
+          rm -rf build/android-root
+          scripts/run-dalvikvm-mac.sh -showversion || true
+          while read -r jar; do [ -z "$jar" ] || [ -s "build/android-root$jar" ] || { echo "missing $jar"; exit 1; }; done \
+            < prebuilts/out/android-14/bootclasspath.txt
+          scripts/preverify.sh boot || { tail -60 build/preverify-boot.log; exit 1; }
+          scripts/boot-image.sh --if-changed || { tail -40 build/aot/boot-image/log; exit 1; }
       - name: Android boot test (hello and WebView test apps)
         continue-on-error: true
         run: |
-          scripts/boot-image.sh --if-changed
           mkdir -p build/apps-ext out
           cp build/apps/hello.apk build/apps/web.apk build/apps-ext/
           ANDROPKG_CORPUS_SECONDS=15 scripts/corpus-mac.sh hello web | tee out/test-summary.txt
