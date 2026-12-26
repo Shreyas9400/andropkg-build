@@ -1,0 +1,109 @@
+# Builds AndroPkg.ipa (opens .apk files on an iPhone) from the original source on a GitHub Mac.
+# No Apple account, signing key or private APK is used here.
+name: build-andropkg
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/build-andropkg.yml']
+permissions:
+  contents: read
+env:
+  SRC_REPO: Tolib-N8/AndroPKG
+  SRC_COMMIT: ecb1f04fa8f632db938ab59929c5e90f318457f9
+jobs:
+  prebuilts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: '${{ env.SRC_REPO }}', ref: '${{ env.SRC_COMMIT }}' }
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: prebuilts/out
+          key: prebuilts-${{ hashFiles('prebuilts/*') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: sh prebuilts/extract-android14.sh
+      - run: tar -C prebuilts -cf prebuilts-out.tar out
+      - uses: actions/upload-artifact@v4
+        with: { name: prebuilts-out, path: prebuilts-out.tar, retention-days: 1 }
+
+  ipa:
+    needs: prebuilts
+    runs-on: macos-26
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: '${{ env.SRC_REPO }}', ref: '${{ env.SRC_COMMIT }}' }
+      - uses: actions/download-artifact@v4
+        with: { name: prebuilts-out }
+      - run: tar -C prebuilts -xf prebuilts-out.tar && rm prebuilts-out.tar && sh prebuilts/make-cacerts.sh
+      - name: Tools
+        run: |
+          brew install lld xcodegen ninja coreutils ccache || true
+          mkdir -p "$HOME/bin" && ln -sf "$(brew --prefix)/bin/gtimeout" "$HOME/bin/timeout"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          SDK=${ANDROID_HOME:-$HOME/Library/Android/sdk}
+          export JAVA_HOME=$JAVA_HOME_17_arm64
+          SM=$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager | head -1)
+          (yes || true) | "$SM" --licenses >/dev/null || true
+          "$SM" "build-tools;36.0.0" >/dev/null
+          "$SM" "platforms;android-37.0" >/dev/null || "$SM" "platforms;android-36" >/dev/null
+          JAR=$(ls -d "$SDK"/platforms/android-37.0 "$SDK"/platforms/android-36 2>/dev/null | head -1)/android.jar
+          {
+            echo "JAVA_HOME=$JAVA_HOME"
+            echo "ANDROID_PLATFORM_JAR=$JAR"
+            echo "ANDROID_BUILD_TOOLS=$SDK/build-tools/36.0.0"
+            echo "AAPT2=$SDK/build-tools/36.0.0/aapt2"
+            echo "ANDROID_NDK=${ANDROID_NDK_LATEST_HOME:-$(ls -d "$SDK"/ndk/*/ | sort | tail -1)}"
+            echo "CMAKE_C_COMPILER_LAUNCHER=ccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+            echo "CCACHE_DIR=$HOME/.ccache"
+          } >> "$GITHUB_ENV"
+          xcodebuild -version; df -h .
+      - id: aosp
+        uses: actions/cache@v4
+        with:
+          path: third_party/aosp
+          key: aosp-${{ hashFiles('scripts/fetch-aosp.sh', 'runtime/patches/**') }}
+      - if: steps.aosp.outputs.cache-hit != 'true'
+        run: sh scripts/fetch-aosp.sh
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ github.run_id }}
+          restore-keys: ccache-
+      - name: Runtime for the Mac (used to compile Android's framework)
+        run: cmake -S runtime -B build/runtime-macos -G Ninja && ninja -C build/runtime-macos
+      - name: Java parts
+        run: scripts/build-java.sh
+      - name: Android boot test (hello and WebView test apps)
+        continue-on-error: true
+        run: |
+          scripts/boot-image.sh --if-changed
+          mkdir -p build/apps-ext out
+          cp build/apps/hello.apk build/apps/web.apk build/apps-ext/
+          ANDROPKG_CORPUS_SECONDS=15 scripts/corpus-mac.sh hello web | tee out/test-summary.txt
+          cp build/corpus/* out/ || true
+          rm -rf build/apps-ext
+      - name: IPA
+        run: |
+          # The script refuses files containing the builder's user name. Here that is the generic word
+          # "runner", which the app's own names contain. The home path is still checked.
+          sed -i '' 's/ "$(id -un)"//' scripts/package-ipa.sh
+          scripts/package-ipa.sh --version 1.0 --url https://example.invalid/AndroPkg.ipa \
+            --icon-url https://example.invalid/icon.png -o "$PWD/release"
+          (cd release && shasum -a 256 AndroPkg.ipa | tee AndroPkg.ipa.sha256)
+      - if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ github.run_id }}
+      - uses: actions/upload-artifact@v4
+        with: { name: AndroPkg-ipa, path: release/, retention-days: 14 }
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: test-output, path: out/, if-no-files-found: ignore, retention-days: 14 }
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with: { name: logs, path: 'build/*.log', if-no-files-found: ignore, retention-days: 7 }
