@@ -97,6 +97,11 @@ jobs:
           rm -rf build/apps-ext
       - name: IPA
         run: |
+          # stage-android-root.sh expects at least one plain test dex (package-ipa.sh leaves it out of the app).
+          mkdir -p build/tests/hello
+          "$JAVA_HOME/bin/javac" --release 8 -nowarn -cp "$ANDROID_PLATFORM_JAR" -d build/tests/hello tests/hello/*.java
+          "$ANDROID_BUILD_TOOLS/d8" --min-api 34 --lib "$ANDROID_PLATFORM_JAR" --output build/tests/hello build/tests/hello/*.class
+          ls -la build/tests/hello/classes.dex
           # The script refuses files containing the builder's user name. Here that is the generic word
           # "runner", which the app's own names contain. The home path is still checked.
           sed -i '' 's/ "$(id -un)"//' scripts/package-ipa.sh
